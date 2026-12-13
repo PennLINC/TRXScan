@@ -1,6 +1,7 @@
 """Fixture recipes, the scoring helpers and the new truth outputs, on the tiny phantom."""
 
 import json
+from pathlib import Path
 
 import nibabel as nib
 import numpy as np
@@ -280,3 +281,99 @@ def test_oblique_acquisition_and_isocenter(tiny_with_field, tmp_path):
     assert not np.allclose(np.abs(img.affine[:3, :3]), np.diag(np.diag(np.abs(img.affine[:3, :3]))), atol=1e-6)   # oblique header
     rec = json.load(open(tmp_path / "obl/derivatives/trxscan/recipe.json"))
     assert rec["Parameters"]["acq_rotation"] == [5.0, 0.0, 0.0] and rec["Parameters"]["isocenter"] == [0.0, -20.0, -30.0]
+
+
+ISO = (4.0, -20.0, -30.0)
+ANAT = ("anat/sub-01_T1w", "anat/sub-01_from-T1w_to-dwi_mode-image_desc-truth_xfm")
+
+
+def _pull(moving, xfm, target):
+    """``moving`` (its first volume) resampled onto ``target``'s grid through a truth transform
+    (a DWI-frame point to the same tissue in the moved frame), trilinear."""
+    from scipy.ndimage import map_coordinates
+
+    M = score.lps_to_ras(score.read_itk_transform(xfm))
+    data = np.asanyarray(moving.dataobj, dtype=np.float64)
+    data = data[..., 0] if data.ndim == 4 else data
+    ijk = np.indices(target.shape[:3]).reshape(3, -1).astype(np.float64)
+    p = target.affine[:3, :3] @ ijk + target.affine[:3, 3:]
+    q = M[:3, :3] @ p + M[:3, 3:]
+    vox = np.linalg.inv(moving.affine)[:3] @ np.vstack([q, np.ones(q.shape[1])])
+    return map_coordinates(data, vox, order=1, mode="constant").reshape(target.shape[:3])
+
+
+@pytest.mark.parametrize("name, kw, moved", [
+    ("phasediff_fieldmap", {"fmap_offset": (-2.0, 3.0, 1.0, -4.0, 2.0, 3.0)},
+     [ANAT, ("fmap/sub-01_acq-gre_magnitude1", "fmap/sub-01_acq-gre_from-fmap_to-dwi_mode-image_desc-truth_xfm")]),
+    ("epi_fieldmap", {"fmap_offset": (-2.0, 3.0, 1.0, -4.0, 2.0, 3.0), "acq_rotation": (6.0, 0.0, 4.0)},
+     [ANAT, ("fmap/sub-01_dir-PA_epi", "fmap/sub-01_dir-PA_from-epi_to-dwi_mode-image_desc-truth_xfm")]),
+    # the QSIPrep graddev fixture: GNL, an oblique acquisition and a moved T1w; plus a moved PA run
+    ("rpe_series", {"gnl": "connectom-300", "gnl_scale": 3.0, "acq_rotation": (6.0, 0.0, 4.0), "pa_offset": (1.0, 2.0, 0.0, 0.0, 3.0, 5.0)},
+     [ANAT, ("derivatives/trxscan/sub-01/dwi/sub-01_dir-PA_desc-cleanb0_dwi", "dwi/sub-01_dir-PA_from-dirPA_to-dwi_mode-image_desc-truth_xfm")]),
+])
+def test_isocenter_writes_the_session_in_one_scanner_frame(tiny_with_field, tmp_path, name, kw, moved):
+    """With ``isocenter`` every image is written relative to it (DWI, fieldmaps, anatomicals and
+    every truth image), and the truth transforms are recomputed for those frames: pulling a moved
+    scan onto the DWI grid through its truth lands the same tissue as without ``isocenter``."""
+    roots = {}
+    for iso in (None, ISO):
+        root = tmp_path / ("iso" if iso else "world")
+        getattr(recipes, name)(root, phantom=tiny_with_field, voxel=2.0, ndirs=2, nb0=1, subsample=None, subject="01",
+                               anat_offset=(3.0, -4.0, 2.0, 5.0, -3.0, 4.0), isocenter=iso, **kw)
+        roots[iso] = root
+    world, iso = roots[None], roots[ISO]
+    # every image, raw and truth, moves by -isocenter in its header and nowhere else
+    imgs = sorted(p.relative_to(world) for p in world.rglob("*.nii.gz"))
+    assert imgs == sorted(p.relative_to(iso) for p in iso.rglob("*.nii.gz")) and len(imgs) >= 8
+    for rel in imgs:
+        a, b = nib.load(world / rel).affine, nib.load(iso / rel).affine
+        assert np.allclose(b[:3, :3], a[:3, :3], atol=1e-6) and np.allclose(b[:3, 3], a[:3, 3] - ISO, atol=1e-4), rel
+    deriv = Path("derivatives/trxscan/sub-01")
+    for mv, xfm in moved:
+        mv_raw = mv if mv.startswith("derivatives") else f"sub-01/{mv}"
+        xfm_p = deriv / xfm
+        # the recorded transform is the world one conjugated into the scanner frame: T(p + c) - c
+        tw, ti = json.load(open(world / f"{xfm_p}.json")), json.load(open(iso / f"{xfm_p}.json"))
+        S = np.eye(4); S[:3, 3] = -np.asarray(ISO)
+        assert np.allclose(ti["WorldTransformRAS"], S @ np.asarray(tw["WorldTransformRAS"]) @ np.linalg.inv(S), atol=1e-9)
+        assert ti["IsocenterRAS"] == list(ISO) and "IsocenterRAS" not in tw and ti["RotationDeg"] == pytest.approx(tw["RotationDeg"], abs=1e-9)
+        dwi = "sub-01/dwi/sub-01_dir-AP_dwi.nii.gz"
+        a = _pull(nib.load(world / f"{mv_raw}.nii.gz"), world / f"{xfm_p}.txt", nib.load(world / dwi))
+        b = _pull(nib.load(iso / f"{mv_raw}.nii.gz"), iso / f"{xfm_p}.txt", nib.load(iso / dwi))
+        assert a.max() > 0 and np.abs(b - a).max() <= 1e-3 * np.abs(a).max(), (mv, np.abs(b - a).max(), np.abs(a).max())
+    if "gnl" in kw:
+        # the GNL truth is the field with the isocenter at the origin of the written DWI frame
+        from trxscan._arrays import vectors
+        from trxscan.simulate import _coef_from
+
+        coef, _ = _coef_from(kw["gnl"], kw["gnl_scale"])
+        gd = {}
+        for k, root in roots.items():
+            img = nib.load(root / deriv / "dwi/sub-01_dir-AP_desc-gnlgraddev_dwi.nii.gz")
+            aff = nib.load(root / dwi).affine
+            dims = tuple(int(v) for v in img.shape[:3])
+            want = vectors(ts._core.GnlField.on_grid(coef, dims, aff).graddev(aff), dims, 9)
+            gd[k] = np.asarray(img.dataobj)
+            assert np.allclose(gd[k], want, atol=1e-5)
+        assert not np.allclose(gd[None], gd[ISO], atol=1e-3)
+
+
+def test_offset_truth_follows_the_isocenter_and_a_mixed_session_warns(tmp_path):
+    T = ts.bids.rigid_offset((2.0, -3.0, 1.0), (4.0, 0.0, -2.0), (10.0, 20.0, -5.0))
+    c = np.array([5.0, -20.0, 30.0])
+    Ti = ts.bids.isocenter_frame(T, c)
+    p = np.array([1.0, 2.0, 3.0])
+    assert np.allclose(Ti[:3, :3], T[:3, :3]) and np.allclose(Ti[:3, :3] @ p + Ti[:3, 3], T[:3, :3] @ (p + c) + T[:3, 3] - c)
+    assert ts.bids.isocenter_frame(T, None) is T
+    img = nib.Nifti1Image(np.ones((4, 4, 4), np.float32), np.diag([2.0, 2.0, 2.0, 1.0]))
+    shifted = ts.bids.to_isocenter(img, c)
+    assert np.allclose(shifted.affine[:3, 3], -c) and np.array_equal(np.asarray(shifted.dataobj), np.asarray(img.dataobj))
+    # a 4x4 offset is a world movement: the same truth as its six numbers about the volume center
+    ds = ts.Dataset(tmp_path / "ds")
+    six = (2.0, -3.0, 1.0, 4.0, 0.0, -2.0)
+    ds.add_anat(img, "01", suffix="T1w", offset=six, isocenter=c)
+    ds.add_anat(img, "01", suffix="T2w", offset=ts.bids._offset_of(six, img), isocenter=c)
+    tx = [json.load(open(tmp_path / f"ds/derivatives/trxscan/sub-01/anat/sub-01_from-{s}_to-dwi_mode-image_desc-truth_xfm.json")) for s in ("T1w", "T2w")]
+    assert np.allclose(tx[0]["WorldTransformRAS"], tx[1]["WorldTransformRAS"])
+    with pytest.warns(UserWarning, match="isocenter"):
+        ds.add_anat(img, "01", suffix="PDw")

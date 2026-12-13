@@ -74,7 +74,9 @@ class Artifacts:
     per-shot motion and dropout in any slice order, single band too, from a rate or an events
     file; exclusive with ``dropout``), ``gnl`` (gradient nonlinearity: ``"whole-body-80"``,
     ``"connectom-300"``, the path of a Siemens ``.grad`` file, or its text) with
-    ``gnl_scale``/``gnl_warp``/``gnl_encoding``/``gnl_jacobian`` and ``isocenter`` (world mm).
+    ``gnl_scale``/``gnl_warp``/``gnl_encoding``/``gnl_jacobian`` and ``isocenter`` (world mm: the run
+    is written relative to it, as a scanner writes its images; give the session's other images
+    the same, ``Dataset.add_anat(isocenter=)``).
 
     ``receive_bias`` shades the image with a head array's periphery-bright receive profile (centre
     ``1 - receive_bias``, corners ``1 + receive_bias``, the GRE magnitude's ``Gre.bias``); the

@@ -162,7 +162,8 @@ def rpe_series(
     written as an ITK text file in the derivatives, so registration can be scored against a
     non-identity. ``acq_rotation`` ``(rx, ry, rz)`` tilts the DWI acquisition grid about its
     centre (an oblique acquisition: the header carries the rotation, the head does not move).
-    ``isocenter`` (world mm) places the scanner isocenter, which matters with ``gnl``. Truth: clean b=0, fieldmap,
+    ``isocenter`` (world mm) places the scanner isocenter, which matters with ``gnl``; like a scanner, every image
+    (DWI, fieldmaps, anatomicals) is written relative to it, and so are the truth transforms. Truth: clean b=0, fieldmap,
     displacement, fibre peaks, GNL fields. ``head`` (every recipe but ``motion``) gives the DWI the
     non-brain head from the phantom's T2w (``Protocol.head``); ``receive_bias`` shades every run
     (``Artifacts.receive_bias``)."""
@@ -179,14 +180,14 @@ def rpe_series(
             sim = obj.simulate((bvals, bvecs), proto, _artifacts(noise, seed, gnl, gnl_scale, isocenter, receive_bias=receive_bias), slices=slices, kspace=False, chunk=chunk, truth_peaks=truth, clean_b0=truth)
             files = ds.add_dwi(sim, subject, parts=parts, truth=truth, dir=d)
             from .bids import _offset_of
-            ds.add_offset_truth(subject, None, "dwi", f"dir{d}", _offset_of(pa_offset, ph.wm), dir=d)
+            ds.add_offset_truth(subject, None, "dwi", f"dir{d}", _offset_of(pa_offset, ph.wm), isocenter=isocenter, dir=d)
         else:
             obj = ph.grid(proto)
             first_obj = first_obj or obj
             sim = obj.simulate((bvals, bvecs), proto, _artifacts(noise, seed, gnl, gnl_scale, isocenter, receive_bias=receive_bias), slices=slices, kspace=False, chunk=chunk, truth_peaks=truth, clean_b0=truth)
             ds.add_dwi(sim, subject, parts=parts, truth=truth, dir=d)
     if anat:
-        ds.add_phantom_anat(ph, subject, offset=anat_offset)
+        ds.add_phantom_anat(ph, subject, offset=anat_offset, isocenter=isocenter)
     rec.write(ds)
     return ds
 
@@ -212,7 +213,7 @@ def epi_fieldmap(
     epi = ph.simulate(scheme((), nb0_epi), _protocol(voxel, coils, accel, mb, tr_s, rev, pad, oversample, echo_spacing_ms, acq_rotation, head=head), arts, slices=slices, kspace=False, chunk=chunk, truth_peaks=False, clean_b0=False)
     ds.add_dwi(epi, subject, suffix="epi", parts=("mag",), truth=False, intended_for=[files[0]], b0_field="pepolar", dir=rev, fmap_offset=fmap_offset)
     if anat:
-        ds.add_phantom_anat(ph, subject, offset=anat_offset)
+        ds.add_phantom_anat(ph, subject, offset=anat_offset, isocenter=isocenter)
     rec.write(ds)
     return ds
 
@@ -236,7 +237,7 @@ def phasediff_fieldmap(
     sim = ph.simulate((bvals, bvecs), _protocol(voxel, coils, accel, mb, tr_s, pe, pad, oversample, echo_spacing_ms, acq_rotation, head=head), _artifacts(noise, seed, None, 1.0, isocenter, receive_bias=receive_bias), slices=slices, kspace=False, chunk=chunk, truth_peaks=truth, clean_b0=truth, gre=gre)
     ds.add_dwi(sim, subject, parts=parts, truth=truth, dir=pe, fmap_entities={"acq": "gre"}, fmap_offset=fmap_offset)
     if anat:
-        ds.add_phantom_anat(ph, subject, offset=anat_offset)
+        ds.add_phantom_anat(ph, subject, offset=anat_offset, isocenter=isocenter)
     rec.write(ds)
     return ds
 
@@ -259,7 +260,7 @@ def multishell(
         sim = ph.simulate((bvals, bvecs), _protocol(voxel, coils, accel, mb, tr_s, d, pad, oversample, echo_spacing_ms, acq_rotation, head=head), _artifacts(noise, seed, None, 1.0, isocenter, receive_bias=receive_bias), slices=slices, kspace=False, chunk=chunk, truth_peaks=truth, clean_b0=truth)
         ds.add_dwi(sim, subject, parts=parts, truth=truth, dir=d)
     if anat:
-        ds.add_phantom_anat(ph, subject, offset=anat_offset)
+        ds.add_phantom_anat(ph, subject, offset=anat_offset, isocenter=isocenter)
     rec.write(ds)
     return ds
 
@@ -292,7 +293,7 @@ def motion(
         "Description": "Head pose applied to each volume (the object moved before the acquisition): translations in mm and rotations in radians about the RAS axes, the qsiprep/fMRIPrep confounds convention Motion.from_confounds reads.",
         **simulation_stamp()}, indent=2) + "\n")
     if anat:
-        ds.add_phantom_anat(ph, subject, offset=anat_offset)
+        ds.add_phantom_anat(ph, subject, offset=anat_offset, isocenter=isocenter)
     rec.write(ds)
     return ds
 
