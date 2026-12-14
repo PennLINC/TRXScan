@@ -150,7 +150,11 @@ as an ITK text transform (`from-<scan>_to-dwi_mode-image_desc-truth_xfm.txt`, th
 that pulls the moved scan onto the DWI grid) with a JSON holding the 4×4 and its magnitudes.
 `acq_rotation` tilts the DWI acquisition grid about its centre (an oblique acquisition, the
 head does not move) and `isocenter` places the scanner isocenter in world mm, which sets
-where the gradient-nonlinearity field is strong.
+where the gradient-nonlinearity field is strong. Like a scanner, every image of the session
+(DWI, fieldmaps, anatomicals and every truth image) is then written relative to it, and the
+truth transforms are recorded in that frame: a world movement `T` becomes `T(p + c) - c`
+(`trxscan.bids.isocenter_frame`), and the JSON adds `IsocenterRAS`. Writing a `Dataset` by
+hand, give `add_anat`/`add_phantom_anat` the simulations' `isocenter=`.
 
 ### Single voxels
 

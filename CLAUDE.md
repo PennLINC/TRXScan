@@ -228,7 +228,11 @@ take `offset` (resampled into the scan's grid by default; `offset_mode="header"`
 header, which qsiprep's anatomical `Conform(deoblique_header=True)` silently discards),
 `Phantom.moved(T)` + `Phantom.grid(like=obj)` put a moved head inside another run's FOV, and
 `Protocol.oblique_deg` tilts the acquisition grid; truths go to `derivatives/trxscan` as ITK
-text transforms, readable with `score.read_itk_transform`. ITK conventions live in Python
+text transforms, readable with `score.read_itk_transform`. `Artifacts.isocenter` writes the whole
+session like a scanner, in world-minus-isocenter: the runs themselves, the anatomicals through
+`add_anat(isocenter=)` (recipes and `mirror` pass it), and the truth transforms conjugated into that
+frame (`bids.isocenter_frame`: `T(p + c) - c`, so the translation changes); offsets stay world
+movements. A session whose writers disagree on it warns. ITK conventions live in Python
 there on purpose: `itk-transforms-rs` would drag a static HDF5 build into the wheel. Use `CARGO_TARGET_DIR=python/target` for wheel builds so they do not block on the
 CLI build's HDF5 compile. Release: tag `X.Y.Z` (no `v`) matching `[workspace.package].version`
 (`.github/workflows/release.yml` builds manylinux/musllinux/macOS/Windows wheels and publishes).

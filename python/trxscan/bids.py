@@ -336,9 +336,12 @@ def offset_image(img: nib.Nifti1Image, T: np.ndarray, mode: str = "resample", ph
         raise ValueError("mode must be 'resample' or 'header'")
     from nibabel.processing import resample_from_to
 
-    moved = nib.Nifti1Image(np.asanyarray(img.dataobj), T @ img.affine)
     target = (img.shape[:3], img.affine)
-    if phase is None:
+    if img.ndim == 4 and phase is None:
+        # a series (an epi fieldmap, a DWI run): every volume moves alike
+        data = np.stack([np.asanyarray(offset_image(img.slicer[..., k], T, mode).dataobj) for k in range(img.shape[3])], axis=3)
+    elif phase is None:
+        moved = nib.Nifti1Image(np.asanyarray(img.dataobj), T @ img.affine)
         data = resample_from_to(moved, target, order=1).get_fdata().astype(np.float32)
     else:
         raw = np.asanyarray(img.dataobj, dtype=np.float64)
@@ -365,9 +368,33 @@ def itk_transform_text(T_ras: np.ndarray) -> str:
     return f"#Insight Transform File V1.0\n#Transform 0\nTransform: AffineTransform_double_3_3\nParameters: {params}\nFixedParameters: 0 0 0\n"
 
 
-def _offset_of(offset: Any, img: nib.Nifti1Image) -> np.ndarray | None:
-    """``offset`` as a 4x4: None, a 4x4, or six numbers ``(tx, ty, tz, rx, ry, rz)`` (mm, deg)
-    about the image's volume centre."""
+def isocenter_frame(T: np.ndarray, isocenter: Sequence[float] | None) -> np.ndarray:
+    """The world (phantom-frame) RAS transform ``T`` as it acts on images written relative to
+    the scanner ``isocenter`` (world mm, the point a scanner calls the origin). With the shift
+    ``S(x) = x - isocenter`` that is ``S T S^-1``: ``T'(p) = T(p + c) - c = R p + (R c + t - c)``,
+    so the rotation stays and the translation does not. ``None`` returns ``T`` itself."""
+    if isocenter is None:
+        return T
+    c = np.asarray(isocenter, dtype=np.float64)
+    S, S_inv = np.eye(4), np.eye(4)
+    S[:3, 3], S_inv[:3, 3] = -c, c
+    return S @ np.asarray(T, dtype=np.float64) @ S_inv
+
+
+def to_isocenter(img: nib.Nifti1Image, isocenter: Sequence[float] | None) -> nib.Nifti1Image:
+    """``img`` (world frame) as a scanner writes it: the header translated so that
+    ``isocenter`` (world RAS mm) is the origin, the voxels untouched. ``None`` returns ``img``."""
+    if isocenter is None:
+        return img
+    S = np.eye(4)
+    S[:3, 3] = -np.asarray(isocenter, dtype=np.float64)
+    return offset_image(img, S, "header")
+
+
+def _offset_of(offset: Any, img: nib.Nifti1Image, isocenter: Sequence[float] | None = None) -> np.ndarray | None:
+    """``offset`` as a 4x4 world (phantom-frame) transform: None, a 4x4, or six numbers
+    ``(tx, ty, tz, rx, ry, rz)`` (mm, deg) about the volume center of ``img``, an image written
+    relative to ``isocenter`` (None: written in the world frame)."""
     if offset is None:
         return None
     o = np.asarray(offset, dtype=np.float64)
@@ -376,6 +403,8 @@ def _offset_of(offset: Any, img: nib.Nifti1Image) -> np.ndarray | None:
     if o.size != 6:
         raise ValueError("offset must be a 4x4 world transform or (tx, ty, tz, rx, ry, rz)")
     centre = img.affine @ np.append((np.asarray(img.shape[:3]) - 1) / 2.0, 1.0)
+    if isocenter is not None:
+        centre[:3] += np.asarray(isocenter, dtype=np.float64)
     return rigid_offset(o[:3], o[3:], centre[:3])
 
 
@@ -391,6 +420,11 @@ class Dataset:
     (noise sigma, truth peaks, GNL fields, dropped shots) goes to ``derivatives/trxscan``
     with the same stems.
 
+    Like a scanner, every image of a session is written in one frame: relative to the
+    isocenter of its simulations (``Artifacts.isocenter``), which :meth:`add_anat` takes as
+    ``isocenter=`` (the truth transforms follow, see :meth:`add_offset_truth`). A session whose
+    images disagree on it gets a warning.
+
     Reopening an existing root keeps its participants and sessions.
     """
 
@@ -402,6 +436,7 @@ class Dataset:
     participants: dict[str, dict[str, Any]] = field(default_factory=dict)
     sessions: dict[str, set[str]] = field(default_factory=dict)
     written: list[Path] = field(default_factory=list)
+    _isocenters: dict[tuple[str | None, str | None], Any] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
@@ -505,6 +540,17 @@ class Dataset:
         self.written.append(path)
         return path
 
+    def _same_frame(self, sub: str, ses: str | None, isocenter: Any, what: str) -> None:
+        """Warn when ``what`` is written relative to another isocenter than the session's
+        earlier images: their coregistration truth would be off by the difference."""
+        key = (self._label(sub, "sub"), self._label(ses, "ses"))
+        iso = None if isocenter is None else tuple(float(v) for v in isocenter)
+        seen = self._isocenters.setdefault(key, iso)
+        if seen != iso:
+            tag = f"sub-{key[0]}" + (f"_ses-{key[1]}" if key[1] else "")
+            warnings.warn(f"{tag}: the {what} is written relative to isocenter {iso}, the session's earlier images to {seen}; "
+                          "pass the simulations' Artifacts.isocenter to every writer of the session", stacklevel=3)
+
     def uri(self, path: Path) -> str:
         """The ``bids::`` URI of a file in this dataset (for ``IntendedFor``)."""
         return "bids::" + path.relative_to(self.root).as_posix()
@@ -529,7 +575,8 @@ class Dataset:
         ``fmap_offset`` moves the subject between the DWI and the fieldmap written here (the
         GRE carried by the run, or this run itself when ``suffix="epi"``); ``dwi_offset`` moves
         this DWI run itself relative to the dataset's other runs (the bvecs stay in the image
-        axes, so a pipeline aligning runs must rotate them); see :meth:`add_anat`.
+        axes, so a pipeline aligning runs must rotate them); see :meth:`add_anat`. The run is
+        already in the frame of its ``Artifacts.isocenter``, and so are its truth transforms.
         Ground truth goes to the derivatives tree when ``truth``. Returns the raw files written."""
         ent: dict[str, Any] = {"sub": self._label(sub, "sub"), "ses": self._label(ses, "ses")}
         if "dir" not in entities:  # default the polarity entity; an explicit dir=None leaves it out
@@ -538,6 +585,8 @@ class Dataset:
         is_fmap = suffix == "epi"
         datatype = "fmap" if is_fmap else "dwi"
         out_dir = self.folder(sub, ses, datatype)
+        iso = sim.artifacts.isocenter
+        self._same_frame(sub, ses, iso, suffix)
         side = dict(sim.sidecar)
         side.pop("ImageComparison", None)
         if b0_field is not None:
@@ -554,7 +603,8 @@ class Dataset:
         use_parts = [p for p in (parts or ("mag",)) if p in ("mag", "phase")]
         complex_out = len(use_parts) > 1 and not is_fmap
         mag_stem: Path | None = None
-        T_epi = _offset_of(fmap_offset, sim.magnitude) if is_fmap else _offset_of(dwi_offset, sim.magnitude)
+        T_world = _offset_of(fmap_offset if is_fmap else dwi_offset, sim.magnitude, iso)
+        T_epi = None if T_world is None else isocenter_frame(T_world, iso)
         for part in use_parts if complex_out else ["mag"]:
             e = {**ent, "part": part if complex_out else None}
             stem = out_dir / bids_name(e, suffix)
@@ -574,9 +624,9 @@ class Dataset:
             bval_p, bvec_p = write_bval_bvec(out_dir / bids_name({**ent, "part": None}, suffix), sim.bvals, sim.bvecs_fsl)
             written += [bval_p, bvec_p]
             self.written += [bval_p, bvec_p]
-        if T_epi is not None:
-            written += self.add_offset_truth(sub, ses, datatype, "epi" if is_fmap else (f"dir{ent['dir']}" if ent.get("dir") else "run"), T_epi,
-                                             **{k: v for k, v in ent.items() if k not in ("sub", "ses")})
+        if T_world is not None:
+            written += self.add_offset_truth(sub, ses, datatype, "epi" if is_fmap else (f"dir{ent['dir']}" if ent.get("dir") else "run"), T_world,
+                                             isocenter=iso, **{k: v for k, v in ent.items() if k not in ("sub", "ses")})
         if sim.gre is not None and not is_fmap:
             written += self.add_gre(sim, sub, ses, intended_for=[written[0]], offset=fmap_offset, **(fmap_entities or {k: ent[k] for k in ("run",) if ent.get(k)}))
         if truth:
@@ -587,14 +637,18 @@ class Dataset:
         """Write the GRE fieldmap simulated with ``sim`` (``magnitude1``/``magnitude2`` +
         ``phasediff`` or ``phase1``/``phase2``) to ``fmap/`` with ``B0FieldIdentifier`` and
         ``IntendedFor``. ``offset`` moves the subject between the DWI and the fieldmap (see
-        :meth:`add_anat`); the field moves with the head."""
+        :meth:`add_anat`); the field moves with the head. The GRE is already in the frame of
+        the run's ``Artifacts.isocenter``, and so is its truth transform."""
         g = sim.gre
         if g is None:
             raise ValueError("the simulation carries no GRE fieldmap (run with gre=Gre())")
         ent: dict[str, Any] = {"sub": self._label(sub, "sub"), "ses": self._label(ses, "ses")}
         ent.update({k: v for k, v in entities.items() if v is not None})
         out_dir = self.folder(sub, ses, "fmap")
-        T = _offset_of(offset, g.magnitude1)
+        iso = sim.artifacts.isocenter
+        self._same_frame(sub, ses, iso, "GRE fieldmap")
+        T_world = _offset_of(offset, g.magnitude1, iso)
+        T = None if T_world is None else isocenter_frame(T_world, iso)
         mv = (lambda im, ph=None: offset_image(im, T, offset_mode, ph)) if T is not None else (lambda im, ph=None: im)
         base: dict[str, Any] = {"B0FieldIdentifier": g.b0_field, "RepetitionTime": g.tr_s, "FlipAngle": g.flip_deg, **simulation_stamp()}
         for k in ("Manufacturer", "ManufacturersModelName", "MagneticFieldStrength"):
@@ -617,8 +671,8 @@ class Dataset:
                 meta["EchoTime"] = te[0] if name == "phase1" else te[1]
             written.append(self._write_img(Path(f"{stem}.nii.gz"), mv(img, "siemens")))
             written.append(self._write_json(Path(f"{stem}.json"), meta))
-        if T is not None:
-            written += self.add_offset_truth(sub, ses, "fmap", "fmap", T, **{k: v for k, v in ent.items() if k not in ("sub", "ses")})
+        if T_world is not None:
+            written += self.add_offset_truth(sub, ses, "fmap", "fmap", T_world, isocenter=iso, **{k: v for k, v in ent.items() if k not in ("sub", "ses")})
         return written
 
     def _add_truth(self, sim: "Simulation", sub: str, ses: str | None, ent: dict[str, Any], suffix: str) -> list[Path]:
@@ -674,30 +728,40 @@ class Dataset:
 
     def add_anat(
         self, img: nib.Nifti1Image, sub: str, ses: str | None = None, *, suffix: str = "T1w",
-        sidecar: dict[str, Any] | None = None, offset: Any = None, offset_mode: str = "resample", **entities: Any,
+        sidecar: dict[str, Any] | None = None, offset: Any = None, offset_mode: str = "resample",
+        isocenter: Sequence[float] | None = None, **entities: Any,
     ) -> list[Path]:
         """Write an anatomical image to ``anat/`` with its sidecar (``sidecar`` keys plus the
         simulation stamp). ``offset`` (``(tx, ty, tz, rx, ry, rz)`` in mm and degrees, or a
         4x4 world transform) moves the subject between this scan and the DWI, by resampling
         the moved head into the scan's grid (``offset_mode="resample"``) or by rotating the
         header (``"header"``); the truth transform is written to the derivatives (see
-        :meth:`add_offset_truth`)."""
+        :meth:`add_offset_truth`). ``img`` is in the phantom's world frame; ``isocenter``, the
+        session's ``Artifacts.isocenter``, writes it relative to the scanner isocenter like the
+        DWI (header translated, voxels untouched)."""
         ent: dict[str, Any] = {"sub": self._label(sub, "sub"), "ses": self._label(ses, "ses")}
         ent.update({k: v for k, v in entities.items() if v is not None})
         out_dir = self.folder(sub, ses, "anat")
+        self._same_frame(sub, ses, isocenter, suffix)
         stem = out_dir / bids_name(ent, suffix)
         meta = {"Manufacturer": "TRXScan", **(sidecar or {}), **simulation_stamp()}
         T = _offset_of(offset, img)
         files = []
         if T is not None:
             img = offset_image(img, T, offset_mode)
-            files += self.add_offset_truth(sub, ses, "anat", suffix, T, **{k: v for k, v in ent.items() if k not in ("sub", "ses")})
+            files += self.add_offset_truth(sub, ses, "anat", suffix, T, isocenter=isocenter, **{k: v for k, v in ent.items() if k not in ("sub", "ses")})
+        img = to_isocenter(img, isocenter)
         return [self._write_img(Path(f"{stem}.nii.gz"), img), self._write_json(Path(f"{stem}.json"), meta)] + files
 
-    def add_offset_truth(self, sub: str, ses: str | None, datatype: str, from_label: str, T: np.ndarray, **entities: Any) -> list[Path]:
+    def add_offset_truth(
+        self, sub: str, ses: str | None, datatype: str, from_label: str, T: np.ndarray, *, isocenter: Sequence[float] | None = None, **entities: Any,
+    ) -> list[Path]:
         """Record a between-scan movement ``T`` (world RAS, 4x4) as ground truth: an ITK text
         transform ``from-<label>_to-dwi`` that resamples the moved image onto the DWI frame,
-        plus its JSON (the 4x4, and translation/rotation magnitudes)."""
+        plus its JSON (the 4x4, and translation/rotation magnitudes). With ``isocenter`` (the
+        images are written relative to it) the recorded transform is ``T`` in that frame, see
+        :func:`isocenter_frame`, and the JSON adds ``IsocenterRAS``."""
+        T = isocenter_frame(T, isocenter)
         out_dir = self.folder(sub, ses, datatype, derivative=True)
         ent = {"sub": self._label(sub, "sub"), "ses": self._label(ses, "ses"), **entities, "from": from_label, "to": "dwi", "mode": "image", "desc": "truth"}
         stem = out_dir / bids_name(ent, "xfm")
@@ -705,27 +769,31 @@ class Dataset:
         p.write_text(itk_transform_text(T))
         self.written.append(p)
         R = T[:3, :3]
-        meta = {
+        meta: dict[str, Any] = {
             "Description": f"Rigid movement of the subject between the DWI and this {from_label}: the ITK transform maps DWI-frame points to the same tissue in the {from_label} frame (what antsApplyTransforms needs to pull the {from_label} onto the DWI grid). WorldTransformRAS is the 4x4 applied to the {from_label} affine.",
             "WorldTransformRAS": T.tolist(), "RotationDeg": float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))), "TranslationMm": float(np.linalg.norm(T[:3, 3])),
-            **simulation_stamp(),
         }
+        if isocenter is not None:
+            meta["Description"] += " Both frames are the scanner's: world RAS minus the isocenter IsocenterRAS, as the images are written."
+            meta["IsocenterRAS"] = [float(v) for v in isocenter]
+        meta.update(simulation_stamp())
         return [p, self._write_json(Path(f"{stem}.json"), meta)]
 
     def add_phantom_anat(
         self, phantom: "Phantom", sub: str, ses: str | None = None, *, suffixes: Sequence[str] = ("T1w", "T2w"),
         mode: str = "auto", zooms: Sequence[float] | None = None, axcodes: Sequence[str] | None = None,
-        sidecar: dict[str, Any] | None = None, offset: Any = None, offset_mode: str = "resample", **entities: Any,
+        sidecar: dict[str, Any] | None = None, offset: Any = None, offset_mode: str = "resample",
+        isocenter: Sequence[float] | None = None, **entities: Any,
     ) -> list[Path]:
         """Write the phantom's T1w/T2w (or synthetic stand-ins, see :func:`phantom_anat`),
         resampled to ``zooms`` / reordered to ``axcodes`` when given, moved by ``offset``
-        (see :meth:`add_anat`) when given."""
+        and written relative to ``isocenter`` (see :meth:`add_anat`) when given."""
         out: list[Path] = []
         for suffix in suffixes:
             img, note = phantom_anat(phantom, suffix, mode)
             img = match_geometry(img, zooms, axcodes)
             meta = {"Description": note, **(sidecar or {})}
-            out += self.add_anat(img, sub, ses, suffix=suffix, sidecar=meta, offset=offset, offset_mode=offset_mode, **entities)
+            out += self.add_anat(img, sub, ses, suffix=suffix, sidecar=meta, offset=offset, offset_mode=offset_mode, isocenter=isocenter, **entities)
         return out
 
     # -- checks --------------------------------------------------------------
@@ -846,7 +914,7 @@ def _mirror_session(ds, base, sub, ses, ph, arts, protocol, anat, fmap, sbref, t
                 meta = {k: side[k] for k in _ANAT_PASSTHROUGH if k in side}
                 say(f"{tag}: anat {key}")
                 ds.add_phantom_anat(ph, sub, ses, suffixes=(suffix,), mode=anat, zooms=hdr.header.get_zooms()[:3],
-                                    axcodes=nib.aff2axcodes(hdr.affine), sidecar=meta, **ents)
+                                    axcodes=nib.aff2axcodes(hdr.affine), sidecar=meta, isocenter=arts.isocenter, **ents)
     # -- dwi runs
     dwi_dir = base / "dwi"
     runs = _runs_in(dwi_dir, "dwi") if dwi_dir.is_dir() else {}
